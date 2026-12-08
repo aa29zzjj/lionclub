@@ -64,7 +64,9 @@ test("build context is deny-by-default with only one docs JSON and defense-in-de
   const inclusions = patterns.filter((item) => item.startsWith("!"));
   assert.deepEqual(inclusions.filter((item) => item.startsWith("!docs")), ["!docs/", "!docs/app-store/", "!docs/app-store/METADATA.zh-Hant.json"]);
   assert.ok(patterns.includes("docs/**")); assert.ok(patterns.includes("docs/app-store/**"));
-  assert.ok(!inclusions.some((item) => /(?:\.env|\.aws|private|data\/|output\/|backups\/|scripts\/|tests\/)/.test(item)));
+  assert.deepEqual(inclusions.filter(item => item.startsWith("!scripts")), ["!scripts/", "!scripts/copy-card-ocr.mjs"]);
+  assert.ok(patterns.includes("scripts/**"));
+  assert.ok(!inclusions.some((item) => /(?:\.env|\.aws|private|data\/|output\/|backups\/|tests\/)/.test(item)));
   assert.ok(patterns.indexOf("**/.env*") > patterns.indexOf("!src/**"));
 });
 
@@ -76,6 +78,15 @@ test("compose exposes only loopback, reads runtime env and uses HTTP-only livene
   assert.match(compose, /127\.0\.0\.1:3000\/login/);
   assert.doesNotMatch(compose, /\/api\/auth\/providers/);
   assert.match(compose, /HTTP liveness ONLY/);
+});
+
+test("compose forwards the opt-in next-phase flag to image compilation with a disabled default", () => {
+  const build = compose.match(/^    build:\n([\s\S]*?)(?=^    \S)/m)?.[1];
+  assert.ok(build, "Missing app build configuration");
+  assert.match(build, /^      args:\n(?:\s*#[^\n]*\n)*        NEXT_PUBLIC_NEXT_PHASE_ENABLED: \$\{NEXT_PUBLIC_NEXT_PHASE_ENABLED:-false\}$/m);
+  assert.match(dockerfile, /^ARG NEXT_PUBLIC_NEXT_PHASE_ENABLED=false$/m);
+  assert.ok(dockerfile.indexOf("ARG NEXT_PUBLIC_NEXT_PHASE_ENABLED=false") < dockerfile.indexOf("RUN npm run build"));
+  assert.doesNotMatch(build, /(?:DATABASE_URL|AUTH_SECRET|APP_SECRETS_NAME|GOOGLE_OAUTH|AWS_)/);
 });
 
 test("workflow is main-gated, opt-in, non-cancelling, least-privilege and contains no destructive deploy commands", () => {

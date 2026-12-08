@@ -1,0 +1,44 @@
+{
+  "startedAt": "2026-12-08T06:17:23.048459+00:00",
+  "sourceCommit": "82a595310c7358709c8f242ca6baa840a54ae49d",
+  "scope": "fresh-empty-local-database-26-migrations-synthetic-fixtures-real-local-TLS-mobile-API",
+  "platform": "darwin-arm64",
+  "nodeVersion": "v22.23.5",
+  "productionOrCloudDatabaseUsed": false,
+  "realMemberDataUsed": false,
+  "cloudOrUIRequests": 0,
+  "plaintextPasswordOrAuthSecretOrPrivateKeyWritten": false,
+  "tlsVerificationBypassed": false,
+  "sourceCodeModified": false,
+  "r3PackageModified": false,
+  "checks": {
+    "all26MigrationsApplied": true,
+    "freshSyntheticSeedCreated": true,
+    "nextAndTlsProxyLoopbackOnly": true,
+    "untrustedApiCertificateRejected": true,
+    "realHttpsMobileApiFlow": true,
+    "prismaDatabaseConnectionsUsePrivateUnixSocket": true
+  },
+  "processesStopped": true,
+  "postgresStopped": true,
+  "verifiedFlowScopes": [
+    "anonymous access denied",
+    "review login",
+    "token refresh",
+    "meetups",
+    "meetup detail",
+    "business card",
+    "notifications",
+    "resource matching"
+  ],
+  "counts": {
+    "migrations": 26,
+    "users": 1,
+    "members": 2,
+    "meetups": 1,
+    "resourceNeeds": 1
+  },
+  "passed": true,
+  "temporaryFilesCleaned": true,
+  "finishedAt": "2026-12-08T06:17:26.574215+00:00"
+}
