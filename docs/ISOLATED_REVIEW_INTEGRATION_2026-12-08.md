@@ -1,6 +1,6 @@
 # Isolated review integration candidate — 2026-12-08
 
-This is a local, committed integration candidate. It has not been pushed, merged into production, deployed, signed, uploaded, submitted for review or runtime-verified against AWS. No real database was accessed or migrated.
+This is a committed integration candidate. The validation below was captured locally. It has not been merged into production, deployed, signed, uploaded, submitted for review or runtime-verified against AWS. No real database was accessed or migrated by this candidate.
 
 ## Source and conflict resolution
 
@@ -72,3 +72,11 @@ Use a fresh test-owned database and synthetic credentials only, after applying a
 To seed, run `node scripts/seed-isolated-review.mjs` with controlled `LIONCLUBS_REVIEW_DATABASE_URL`, matching `LIONCLUBS_REVIEW_DB_CONFIRM`, and a synthetic `LIONCLUBS_REVIEW_PASSWORD` of 16–72 bytes. Do not print credential values or inline them into shell history. The script refuses an unconfirmed target or unexpected existing members/users.
 
 For local TLS verification, a test CA can issue a certificate with `IP:127.0.0.1` SAN to a loopback HTTPS proxy forwarding to the loopback application. Run `node scripts/check-isolated-review.mjs` with `NODE_EXTRA_CA_CERTS` pointing to that test CA file, `MOBILE_APP_REVIEW_API_ORIGIN=https://127.0.0.1:<TLS-port>`, and the same synthetic password. The checker accepts HTTPS loopback and retains certificate/hostname verification; never disable TLS verification. This local smoke proves only the test CA/loopback path, not the public IP's official certificate, public backend or App Store build.
+
+## Fresh synthetic HTTPS/API acceptance
+
+The executable application at `82a595310c7358709c8f242ca6baa840a54ae49d` passed a real local production-server smoke run after all 26 migrations and the current synthetic seed were applied to a new empty private PostgreSQL database. The supplied checker verified anonymous denial, password login, token refresh, meetup list/detail, business-card response, cooperation notices and resource matching. A TLS certificate without the test CA was first rejected; trusting only the temporary test CA allowed the same HTTPS flow. No certificate verification was disabled.
+
+This run used Darwin ARM64 and private Unix-socket Prisma connections, so it does not prove a Linux image, public IP certificate, cloud RDS TLS, container isolation, OCR/user interaction or real-device routing. Its database contained only newly generated fixtures. All owned PostgreSQL/server/proxy processes and temporary files were cleaned up. The sanitized receipt is [docs/validation/isolated-review-local-tls-2026-12-08.json](validation/isolated-review-local-tls-2026-12-08.json). Later documentation-only commits do not change the tested application bytes.
+
+The previously documented Amplify review origin was rechecked on 2026-12-08 and returned HTTP 404. The source Amplify account currently lists only its auto-built production `main` branch. Updating the existing draft PR does not create or publish that missing review branch. Public deployment and the actual App Store Connect build remain separate release gates.
