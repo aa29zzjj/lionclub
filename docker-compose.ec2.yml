@@ -11,6 +11,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # This public flag must reach Next.js/OCR at build time as well as runtime.
+        NEXT_PUBLIC_NEXT_PHASE_ENABLED: ${NEXT_PUBLIC_NEXT_PHASE_ENABLED:-false}
     image: lionclub-app:latest
     ports:
       - "127.0.0.1:3000:3000"

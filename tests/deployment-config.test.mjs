@@ -80,6 +80,15 @@ test("compose exposes only loopback, reads runtime env and uses HTTP-only livene
   assert.match(compose, /HTTP liveness ONLY/);
 });
 
+test("compose forwards the opt-in next-phase flag to image compilation with a disabled default", () => {
+  const build = compose.match(/^    build:\n([\s\S]*?)(?=^    \S)/m)?.[1];
+  assert.ok(build, "Missing app build configuration");
+  assert.match(build, /^      args:\n(?:\s*#[^\n]*\n)*        NEXT_PUBLIC_NEXT_PHASE_ENABLED: \$\{NEXT_PUBLIC_NEXT_PHASE_ENABLED:-false\}$/m);
+  assert.match(dockerfile, /^ARG NEXT_PUBLIC_NEXT_PHASE_ENABLED=false$/m);
+  assert.ok(dockerfile.indexOf("ARG NEXT_PUBLIC_NEXT_PHASE_ENABLED=false") < dockerfile.indexOf("RUN npm run build"));
+  assert.doesNotMatch(build, /(?:DATABASE_URL|AUTH_SECRET|APP_SECRETS_NAME|GOOGLE_OAUTH|AWS_)/);
+});
+
 test("workflow is main-gated, opt-in, non-cancelling, least-privilege and contains no destructive deploy commands", () => {
   assert.match(workflow, /permissions:\s*\n\s+contents: read/);
   assert.match(workflow, /cancel-in-progress: false/);
