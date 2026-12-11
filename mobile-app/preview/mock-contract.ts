@@ -51,6 +51,10 @@ export function createApiClient(baseUrl: string): NativeApi {
     serviceRequest: async (method: string, query: string) => method !== "GET" ? { status: 409, data: { error: "合成介面預覽：操作未儲存，草稿保留。" } } : new URLSearchParams(query).get("view")?.endsWith("export") ? { status: 200, data: { filename: "LionClubs-synthetic-preview.md", content: "# 合成服務摘要\n\n此文件只有合成資料，不是正式會員紀錄。\n\n已確認服務：4 小時\n待確認：2 小時\n\n不是官方核定服務證明。" } } : { status: 200, data: servicePreviewData(getPreviewMember().id) },
     me: async () => getPreviewMember(),
     hasStoredSession: async () => false,
+    getWebsiteUrl: async (path: string) => {
+      if (!["/profile", "/account/delete", "/privacy", "/terms", "/support"].includes(path)) throw new ApiError("UNKNOWN", "合成預覽沒有這個網頁。", 409);
+      return new URL(path, baseUrl).href;
+    },
     getOAuthProviders: async () => ["google", "apple"],
     getFriends: async () => {
       if (notificationFixture === "compose-error") throw new ApiError("NETWORK_ERROR", "合成情境：活動與好友尚未讀取完成，請重新讀取。");

@@ -6,19 +6,39 @@ const day = 86_400_000;
 const organizationId = "review-only-club";
 const peerId = "isolated-review-host";
 const email = "reviewer@lionclubs-review.example.test";
+const peerEmail = "peer@lionclubs-review.example.test";
+const passwordHashIsValid = value => typeof value === "string" && /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(value);
 
-/** Provision one synthetic member in a fresh, separately migrated database. */
-export async function seedIsolatedReview(prisma, passwordHash, now = new Date()) {
+/** Provision only the two known synthetic members in a separately migrated database.
+ * The peer stays non-login unless a separate password hash is explicitly supplied.
+ * Re-running never replaces an existing member's password or grants admin roles. */
+export async function seedIsolatedReview(prisma, passwordHash, now = new Date(), options = {}) {
+  if (!passwordHashIsValid(passwordHash) || !options || typeof options !== "object" || Array.isArray(options)
+    || Object.keys(options).some(key => key !== "peerPasswordHash")
+    || (options.peerPasswordHash !== undefined && (!passwordHashIsValid(options.peerPasswordHash) || options.peerPasswordHash === passwordHash))) {
+    throw Error("REVIEW_SETTINGS_REQUIRED");
+  }
   return prisma.$transaction(async tx => {
-    const organizations = await tx.organization.findMany({ select: { id: true }, take: 2 });
-    const users = await tx.user.findMany({ select: { id: true, email: true, memberId: true }, take: 2 });
-    if (organizations.length > 1 || organizations.some(org => org.id !== organizationId)
-      || users.length > 1 || users.some(user => user.email !== email)) throw Error("REVIEW_DATABASE_CONTAINS_EXISTING_DATA");
-    const members = await tx.member.findMany({ select: { id: true, email: true, organizationId: true }, take: 3 });
+    const organizations = await tx.organization.findMany({ select: { id: true, level: true, districtCode: true }, take: 2 });
+    const users = await tx.user.findMany({ select: { id: true, email: true, memberId: true, passwordHash: true }, take: 3 });
+    if (organizations.length > 1 || organizations.some(org => org.id !== organizationId || org.level !== "club" || org.districtCode !== "REVIEW")
+      || users.length > 2 || users.some(user => ![email, peerEmail].includes(user.email) || !passwordHashIsValid(user.passwordHash))
+      || await tx.adminRole.count()) throw Error("REVIEW_DATABASE_CONTAINS_EXISTING_DATA");
+    const members = await tx.member.findMany({ select: {
+      id: true, email: true, organizationId: true, status: true, role: true,
+      organizationAssignmentStatus: true, deletedAt: true,
+    }, take: 3 });
     const reviewer = members.find(member => member.email === email);
+    const peer = members.find(member => member.id === peerId);
+    const reviewerUser = users.find(user => user.email === email);
+    const peerUser = users.find(user => user.email === peerEmail);
     if (members.length > 2 || members.some(member =>
-      member.organizationId !== organizationId || (member.email !== email && !(member.id === peerId && member.email === null)))
-      || (users.length ? users[0].memberId !== reviewer?.id : Boolean(reviewer))) throw Error("REVIEW_DATABASE_CONTAINS_EXISTING_DATA");
+      member.organizationId !== organizationId || member.status !== "ACTIVE" || member.role !== "MEMBER"
+      || member.organizationAssignmentStatus !== "ASSIGNED" || member.deletedAt !== null
+      || (member.id === peerId ? ![null, peerEmail].includes(member.email) : member.email !== email))
+      || Boolean(reviewer) !== Boolean(reviewerUser) || (reviewerUser && reviewerUser.memberId !== reviewer?.id)
+      || (peerUser && (peerUser.memberId !== peerId || peer?.email !== peerEmail))
+      || (peer?.email === peerEmail && !peerUser)) throw Error("REVIEW_DATABASE_CONTAINS_EXISTING_DATA");
 
     await tx.organization.upsert({
       where: { id: organizationId }, update: {},
@@ -33,6 +53,13 @@ export async function seedIsolatedReview(prisma, passwordHash, now = new Date())
       where: { id: peerId }, update: {},
       create: { id: peerId, organizationId, name: "示範主揪", status: "ACTIVE", organizationAssignmentStatus: "ASSIGNED" },
     });
+    if (options.peerPasswordHash && !peerUser) {
+      await tx.member.update({
+        where: { id: peerId },
+        data: { email: peerEmail, emailVerifiedAt: now,
+          user: { create: { email: peerEmail, passwordHash: options.peerPasswordHash } } },
+      });
+    }
     const meetup = await tx.meetup.upsert({
       where: { hostId_requestId: { hostId: peerId, requestId: "review-meetup" } }, update: {},
       create: { organizationId, hostId: peerId, requestId: "review-meetup", title: "志工交流晚餐", category: "餐敘",
@@ -67,20 +94,27 @@ export async function seedIsolatedReview(prisma, passwordHash, now = new Date())
     if (+notice.availableAt < +now - 29 * day) {
       await tx.phaseNotice.update({ where: { id: notice.id }, data: { availableAt: now } });
     }
-    return { email, alreadyProvisioned: Boolean(reviewer) };
+    return { email, alreadyProvisioned: Boolean(reviewer),
+      peerEmail: peerUser || options.peerPasswordHash ? peerEmail : null,
+      peerAlreadyProvisioned: Boolean(peerUser) };
   }, { isolationLevel: "Serializable", timeout: 30_000 });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const databaseUrl = process.env.LIONCLUBS_REVIEW_DATABASE_URL;
   const password = process.env.LIONCLUBS_REVIEW_PASSWORD;
+  const peerPassword = process.env.LIONCLUBS_REVIEW_PEER_PASSWORD;
   try {
     if (!databaseUrl || !password || Buffer.byteLength(password) < 16 || Buffer.byteLength(password) > 72) throw Error("REVIEW_SETTINGS_REQUIRED");
+    if (peerPassword !== undefined && (Buffer.byteLength(peerPassword) < 16 || Buffer.byteLength(peerPassword) > 72 || peerPassword === password)) {
+      throw Error("REVIEW_SETTINGS_REQUIRED");
+    }
     const url = new URL(databaseUrl);
     if (!["postgres:", "postgresql:"].includes(url.protocol)) throw Error("INVALID_REVIEW_TARGET");
     if (!process.env.LIONCLUBS_REVIEW_DB_CONFIRM || process.env.LIONCLUBS_REVIEW_DB_CONFIRM !== url.host + url.pathname) throw Error("REVIEW_TARGET_NOT_CONFIRMED");
     const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
-    try { console.log(JSON.stringify(await seedIsolatedReview(prisma, await bcrypt.hash(password, 12)))); }
+    try { console.log(JSON.stringify(await seedIsolatedReview(prisma, await bcrypt.hash(password, 12), new Date(),
+      peerPassword === undefined ? {} : { peerPasswordHash: await bcrypt.hash(peerPassword, 12) }))); }
     finally { await prisma.$disconnect(); }
   } catch {
     console.error("審查環境初始化失敗，請核對獨立資料庫、遷移及初始化設定。");

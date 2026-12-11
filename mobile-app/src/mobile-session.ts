@@ -1,8 +1,19 @@
-/** Pure coordinator for the app-wide token pair. Storage is injected; this
- * module never accesses native storage, sends requests or logs token values. */
+/** Pure coordinator for one app-wide, backend-bound session. Storage is
+ * injected; this module never sends requests or treats token claims as auth. */
+import type { MobileBackendBinding } from "./review-backend";
 export const MOBILE_ACCESS_TOKEN_KEY = "lionclubs.mobile.accessToken";
 export const MOBILE_REFRESH_TOKEN_KEY = "lionclubs.mobile.refreshToken";
+export const MOBILE_SESSION_KEY = "lionclubs.mobile.session.v1";
 export type MobileTokenPair = { accessToken: string; refreshToken: string };
+export type MobileSessionIdentity = MobileBackendBinding & { memberId: string };
+export type MobileSessionRecord = MobileSessionIdentity & MobileTokenPair & { version: 1 };
+export type MobileSessionSnapshot = {
+  accessToken: string | null; refreshToken: string | null;
+  binding: MobileBackendBinding | null; memberId: string | null; legacy: boolean;
+};
+export class MobileSessionRecordError extends Error {
+  constructor() { super("MOBILE_SESSION_RECORD_INVALID"); }
+}
 export type MobileTokenStorage = {
   getItem(key: string): Promise<unknown>;
   setItem(key: string, value: string): Promise<void>;
@@ -11,7 +22,6 @@ export type MobileTokenStorage = {
 export class MobileSessionChangedError extends Error {
   constructor() { super("MOBILE_SESSION_CHANGED"); }
 }
-const storedToken = (value: unknown): string | null => typeof value === "string" && value.length > 0 ? value : null;
 export function mobileTokenPair(value: unknown): MobileTokenPair {
   const pair = value as Partial<MobileTokenPair> | null;
   if (!pair || Array.isArray(pair) || ![pair.accessToken, pair.refreshToken].every(token =>
@@ -21,8 +31,33 @@ export function mobileTokenPair(value: unknown): MobileTokenPair {
   return { accessToken: pair.accessToken!, refreshToken: pair.refreshToken! };
 }
 
+function sessionIdentity(value: MobileSessionIdentity): MobileSessionIdentity {
+  if (!value || !["primary", "review"].includes(value.backendId)
+    || typeof value.origin !== "string" || value.origin.length > 2048
+    || typeof value.memberId !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(value.memberId)) throw new MobileSessionRecordError();
+  try {
+    const url = new URL(value.origin);
+    if (url.protocol !== "https:" || url.origin !== value.origin || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw Error();
+  } catch { throw new MobileSessionRecordError(); }
+  return { backendId: value.backendId, origin: value.origin, memberId: value.memberId };
+}
+
+function readRecord(raw: unknown): MobileSessionRecord | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    if (typeof raw !== "string" || raw.length > 40_000) throw Error();
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value) || value.version !== 1
+      || Object.keys(value).sort().join(",") !== "accessToken,backendId,memberId,origin,refreshToken,version") throw Error();
+    return { version: 1, ...sessionIdentity(value), ...mobileTokenPair(value) };
+  } catch { throw new MobileSessionRecordError(); }
+}
+
 export function createMobileSessionCoordinator(storage: MobileTokenStorage, changedError: () => Error = () => new MobileSessionChangedError()) {
   let epoch = 0;
+  // If the OS cannot confirm a mutation/clear, do not reuse a residual item
+  // during this process. Only a successful explicit clear can lift this fence.
+  let unconfirmed = false;
   let queue: Promise<void> = Promise.resolve();
   let refreshFlight: { epoch: number; promise: Promise<boolean> } | undefined;
   const capture = () => epoch;
@@ -45,23 +80,42 @@ export function createMobileSessionCoordinator(storage: MobileTokenStorage, chan
   }
   async function snapshot(expected: number) {
     return exclusive(expected, async check => {
-      const accessToken = storedToken(await storage.getItem(MOBILE_ACCESS_TOKEN_KEY)); check();
-      const refreshToken = storedToken(await storage.getItem(MOBILE_REFRESH_TOKEN_KEY)); check();
-      return { accessToken, refreshToken };
+      if (unconfirmed) throw new MobileSessionRecordError();
+      const record = readRecord(await storage.getItem(MOBILE_SESSION_KEY)); check();
+      if (record) return {
+        accessToken: record.accessToken, refreshToken: record.refreshToken,
+        binding: { backendId: record.backendId, origin: record.origin }, memberId: record.memberId, legacy: false,
+      } satisfies MobileSessionSnapshot;
+      // A legacy pair has no trustworthy backend binding. Never infer primary
+      // from it, decode its claims, or send either credential during migration.
+      const access = await storage.getItem(MOBILE_ACCESS_TOKEN_KEY); check();
+      const refresh = await storage.getItem(MOBILE_REFRESH_TOKEN_KEY); check();
+      return { accessToken: null, refreshToken: null, binding: null, memberId: null,
+        legacy: access !== null && access !== undefined || refresh !== null && refresh !== undefined } satisfies MobileSessionSnapshot;
     });
   }
-  async function writePair(expected: number, value: unknown) {
+  async function writePair(expected: number, value: unknown, identity?: MobileSessionIdentity) {
     assertCurrent(expected); const pair = mobileTokenPair(value);
     await exclusive(expected, async check => {
+      if (unconfirmed) throw new MobileSessionRecordError();
       try {
-        await storage.setItem(MOBILE_ACCESS_TOKEN_KEY, pair.accessToken); check();
-        await storage.setItem(MOBILE_REFRESH_TOKEN_KEY, pair.refreshToken); check();
+        // Initial login supplies the confirmed destination/member. Rotations
+        // preserve the existing identity even if the server updates email.
+        const previous = identity ? null : readRecord(await storage.getItem(MOBILE_SESSION_KEY)); check();
+        const bound = sessionIdentity(identity ?? previous!);
+        const record: MobileSessionRecord = { version: 1, ...bound, ...pair };
+        // Remove obsolete keys before committing the only current item. A
+        // legacy cleanup failure must not leave a newly usable session.
+        await storage.removeItem(MOBILE_ACCESS_TOKEN_KEY); check();
+        await storage.removeItem(MOBILE_REFRESH_TOKEN_KEY); check();
+        await storage.setItem(MOBILE_SESSION_KEY, JSON.stringify(record)); check();
       } catch (error) {
-        // Do not leave a half-written pair as a successful login/rotation.
-        // A newer login/logout already owns a queued clear, so an old epoch
-        // must not schedule a late cleanup against its replacement's tokens.
+        // A native item update can fail. Never report a saved session, and do
+        // not let old cleanup touch a replacement login queued behind us.
         if (isCurrent(expected)) {
-          try { await storage.removeItem(MOBILE_ACCESS_TOKEN_KEY); } catch {}
+          unconfirmed = true;
+          try { await storage.removeItem(MOBILE_SESSION_KEY); } catch {}
+          if (isCurrent(expected)) try { await storage.removeItem(MOBILE_ACCESS_TOKEN_KEY); } catch {}
           if (isCurrent(expected)) try { await storage.removeItem(MOBILE_REFRESH_TOKEN_KEY); } catch {}
         }
         throw error;
@@ -70,10 +124,21 @@ export function createMobileSessionCoordinator(storage: MobileTokenStorage, chan
   }
   async function clear(expected: number) {
     return exclusive(expected, async check => {
-      const previousAccessToken = storedToken(await storage.getItem(MOBILE_ACCESS_TOKEN_KEY)); check();
-      await storage.removeItem(MOBILE_ACCESS_TOKEN_KEY); check();
-      await storage.removeItem(MOBILE_REFRESH_TOKEN_KEY); check();
-      return previousAccessToken;
+      try {
+        const raw = await storage.getItem(MOBILE_SESSION_KEY); check();
+        let previous: MobileSessionRecord | null = null;
+        // Corrupt/unconfirmed metadata must remain clearable, without
+        // forwarding any credential whose local state was not confirmed.
+        if (!unconfirmed) try { previous = readRecord(raw); } catch {}
+        await storage.removeItem(MOBILE_SESSION_KEY); check();
+        await storage.removeItem(MOBILE_ACCESS_TOKEN_KEY); check();
+        await storage.removeItem(MOBILE_REFRESH_TOKEN_KEY); check();
+        unconfirmed = false;
+        return previous;
+      } catch (error) {
+        if (isCurrent(expected)) unconfirmed = true;
+        throw error;
+      }
     });
   }
   function refreshOnce(expected: number, work: () => Promise<boolean>) {

@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { NATIVE_OAUTH_REDIRECT_URI as callback, NATIVE_OAUTH_PROTOCOL_VERSION, createNativeOAuthAttempt, nativeOAuthErrorMessage, readNativeOAuthBootstrap, readNativeOAuthCallback, waitForNativeOAuth } from "../mobile-app/src/native-oauth";
+import { MOBILE_SESSION_KEY as SESSION, type MobileSessionRecord } from "../mobile-app/src/mobile-session";
 
 type Options = Parameters<typeof waitForNativeOAuth>[0];
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
@@ -14,6 +15,7 @@ const state = "s".repeat(43), code = "c".repeat(43), otherState = "t".repeat(43)
 const boundQuery = (query: string, boundState = state) => `state=${boundState}&protocolVersion=2${query ? `&${query}` : ""}`;
 const callbackUrl = (query = `code=${code}`, boundState = state) => `${callback}?${boundQuery(query, boundState)}`;
 const apiBase = "https://native.example.invalid";
+const reviewBase = "https://review.example.invalid";
 const bootstrapUrl = `${apiBase}/api/mobile/auth/oauth/bootstrap?token=synthetic-bootstrap-token`;
 const bootstrap = (overrides: Record<string, unknown> = {}) => ({ protocolVersion: 2, state, bootstrapUrl, ...overrides });
 
@@ -225,12 +227,13 @@ let compiled: Promise<string>;
 type ClientOptions = {
   openFailure?: boolean;
   startData?: (body: any) => unknown;
+  exchangeData?: (body: any) => unknown;
   callbackUrls?: (body: any) => string[];
   crypto?: unknown;
 };
 async function clientHarness(options: ClientOptions = {}) {
   compiled ??= build({ absWorkingDir: fileURLToPath(new URL("../", import.meta.url)), entryPoints: ["mobile-app/src/contract.ts"], bundle: true,
-    write: false, format: "cjs", platform: "node", target: "node22", plugins: [{ name: "synthetic-oauth", setup(builder) {
+    write: false, format: "cjs", platform: "node", target: "node22", define: { REVIEW_API_ORIGIN: JSON.stringify(reviewBase) }, plugins: [{ name: "synthetic-oauth", setup(builder) {
       builder.onResolve({ filter: /^@(?:capacitor|aparajita)\// }, () => ({ path: "native", namespace: "test-stub" }));
       builder.onLoad({ filter: /.*/, namespace: "test-stub" }, () => ({ contents: `const h=globalThis.__oauthTest;
         export const Capacitor={getPlatform:()=>"ios"}; export const CapacitorHttp={request:o=>h.request(o)};
@@ -243,18 +246,37 @@ async function clientHarness(options: ClientOptions = {}) {
     urlCallback: (_: unknown) => {}, callbackUrls() { return options.callbackUrls?.(h.startBody) ?? [callbackUrl(`code=${code}`, h.startBody.state)]; },
     async request(request: any) {
       requests.push(request);
+      if (request.url.endsWith("/providers")) {
+        assert.equal(request.url, `${apiBase}/api/mobile/auth/providers`);
+        return { status: 200, data: { protocolVersion: 2, providers: [{ id: "google", enabled: true }, { id: "apple", enabled: false }] } };
+      }
       if (request.url.endsWith("/start")) {
         h.startBody = request.data;
         return { status: 200, data: options.startData ? options.startData(request.data) : bootstrap({ state: request.data.state }) };
       }
       assert.equal(request.url, `${apiBase}/api/mobile/auth/oauth/exchange`);
-      return { status: 200, data: { accessToken: "synthetic-access", refreshToken: "synthetic-refresh" } };
+      return { status: 200, data: options.exchangeData ? options.exchangeData(request.data)
+        : { accessToken: "synthetic-access", refreshToken: "synthetic-refresh", memberId: "synthetic-member" } };
   } };
   const context = { module: { exports: {} as any }, exports: {}, require: createRequire(import.meta.url), __oauthTest: h,
     URL, setTimeout, clearTimeout, TextEncoder, crypto: options.crypto ?? webcrypto };
   runInNewContext(await compiled, context);
   return { client: context.module.exports.createApiClient(apiBase), requests, storage, writes, opens, state: h };
 }
+
+test("pre-login provider discovery uses primary even with a configured review origin and stored review session", async () => {
+  const h = await clientHarness();
+  const record: MobileSessionRecord = { version: 1, backendId: "review", origin: reviewBase, memberId: "review-member",
+    accessToken: "opaque-review-access", refreshToken: "opaque-review-refresh" };
+  h.storage.set(SESSION, JSON.stringify(record));
+  assert.deepEqual(JSON.parse(JSON.stringify(await h.client.getOAuthProviders())), ["google"]);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].url, `${apiBase}/api/mobile/auth/providers`);
+  assert.equal("Authorization" in h.requests[0].headers, false);
+  assert.equal("x-lionclubs-member" in h.requests[0].headers, false);
+  assert.deepEqual(JSON.parse(h.storage.get(SESSION)!), record);
+  assert.equal(h.writes.length, 0);
+});
 
 for (const provider of ["google", "apple"] as const) test(`iOS ${provider} v2 sends challenge only to start and verifier only to the state-bound exchange`, async () => {
   const h = await clientHarness({ callbackUrls: body => [callbackUrl(`code=${code}`, otherState), `${callback}?code=${code}`, callbackUrl(`code=${code}`, body.state)] });
@@ -274,9 +296,21 @@ for (const provider of ["google", "apple"] as const) test(`iOS ${provider} v2 se
   assert.equal(JSON.stringify(start).includes(exchange.data.codeVerifier), false);
   assert.equal(JSON.stringify(h.opens).includes(exchange.data.codeVerifier), false);
   assert.equal("Authorization" in start.headers, false); assert.equal("Authorization" in exchange.headers, false);
-  assert.equal(h.storage.get("lionclubs.mobile.accessToken"), "synthetic-access");
-  assert.equal(h.storage.get("lionclubs.mobile.refreshToken"), "synthetic-refresh"); assert.equal(h.state.removed, 2);
+  assert.deepEqual(JSON.parse(h.storage.get(SESSION)!), { version: 1, backendId: "primary", origin: apiBase,
+    memberId: "synthetic-member", accessToken: "synthetic-access", refreshToken: "synthetic-refresh" });
+  assert.equal(h.storage.size, 1);
+  assert.equal(h.writes.length, 1); assert.equal(h.writes[0].key, SESSION);
+  assert.equal(h.storage.get("lionclubs.mobile.accessToken"), undefined);
+  assert.equal(h.storage.get("lionclubs.mobile.refreshToken"), undefined); assert.equal(h.state.removed, 2);
 });
+
+for (const memberId of [undefined, null, "", "invalid member", "m".repeat(201)]) {
+  test(`OAuth exchange cannot save a session without confirmed member identity (${String(memberId).slice(0, 24)})`, async () => {
+    const h = await clientHarness({ exchangeData: () => ({ accessToken: "synthetic-access", refreshToken: "synthetic-refresh", memberId }) });
+    await assert.rejects(h.client.loginWithProvider("google"), { message: "登入環境無法確認。" });
+    assert.equal(h.requests.length, 2); assert.equal(h.storage.size, 0); assert.equal(h.writes.length, 0);
+  });
+}
 
 test("iOS contract rejects Browser.open failure promptly and never exchanges or stores a handoff", async () => {
   const h = await clientHarness({ openFailure: true });

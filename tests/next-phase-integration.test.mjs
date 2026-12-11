@@ -169,3 +169,125 @@ test("isolated reviewer receives a seeded cooperation invitation linked to the d
   assert.equal(resources.status, 200);
   assert.equal(resources.data.needs[0].title, "公益講座保險協助");
 });
+
+test("an explicitly provisioned synthetic peer can log in and complete a real two-member interaction without admin", { timeout: 120000 }, async t => {
+  const { seedIsolatedReview } = await import("../scripts/seed-isolated-review.mjs");
+  const { hash, compare } = await import("bcryptjs");
+  const sim = await createSimulation({ environment: { NEXT_PUBLIC_NEXT_PHASE_ENABLED: "true" } });
+  t.after(() => sim.close());
+  const reviewerPassword = "synthetic-reviewer-password";
+  const peerPassword = "synthetic-peer-password";
+  const reviewerHash = await hash(reviewerPassword, 4);
+  const peerHash = await hash(peerPassword, 4);
+
+  await t.test("default seed remains a single login; peer activation is explicit and does not reset passwords", async () => {
+    const first = await seedIsolatedReview(sim.prisma, reviewerHash);
+    assert.equal(first.peerEmail, null);
+    assert.equal(await sim.prisma.user.count(), 1);
+    assert.equal((await sim.prisma.member.findUniqueOrThrow({ where: { id: "isolated-review-host" } })).email, null);
+    await assert.rejects(seedIsolatedReview(sim.prisma, reviewerHash, new Date(), { peerPasswordHash: reviewerHash }), /REVIEW_SETTINGS_REQUIRED/);
+    const enabled = await seedIsolatedReview(sim.prisma, reviewerHash, new Date(), { peerPasswordHash: peerHash });
+    assert.equal(enabled.peerEmail, "peer@lionclubs-review.example.test");
+    assert.equal(enabled.peerAlreadyProvisioned, false);
+    const before = await sim.prisma.user.findMany({ orderBy: { email: "asc" } });
+    const again = await seedIsolatedReview(sim.prisma, await hash("synthetic-new-reviewer-password", 4), new Date(), {
+      peerPasswordHash: await hash("synthetic-new-peer-password", 4),
+    });
+    assert.equal(again.peerAlreadyProvisioned, true);
+    // Omitting the optional peer password after activation must not remove it.
+    assert.equal((await seedIsolatedReview(sim.prisma, reviewerHash)).peerEmail, enabled.peerEmail);
+    const after = await sim.prisma.user.findMany({ orderBy: { email: "asc" } });
+    assert.deepEqual(after.map(user => [user.id, user.email, user.memberId, user.passwordHash]), before.map(user => [user.id, user.email, user.memberId, user.passwordHash]));
+    assert.equal(after.length, 2);
+    assert.equal(await compare(peerPassword, after.find(user => user.email === enabled.peerEmail).passwordHash), true);
+    assert.equal(await sim.prisma.adminRole.count(), 0);
+    const members = await sim.prisma.member.findMany();
+    assert.equal(members.length, 2);
+    assert.ok(members.every(member => member.status === "ACTIVE" && member.role === "MEMBER"
+      && member.organizationAssignmentStatus === "ASSIGNED" && member.organizationId === "review-only-club"));
+  });
+
+  await t.test("both credentials authenticate against real routes and ordinary-owner ACL completes the response", async () => {
+    const reviewer = await sim.call("/api/mobile/auth/login", "POST", {
+      email: "reviewer@lionclubs-review.example.test", password: reviewerPassword,
+    });
+    const peer = await sim.call("/api/mobile/auth/login", "POST", {
+      email: "peer@lionclubs-review.example.test", password: peerPassword,
+    });
+    assert.equal(reviewer.status, 200, JSON.stringify(reviewer.data));
+    assert.equal(peer.status, 200, JSON.stringify(peer.data));
+    assert.notEqual(reviewer.data.memberId, peer.data.memberId);
+    assert.equal(peer.data.memberId, "isolated-review-host");
+    assert.equal((await sim.call("/api/mobile/auth/login", "POST", {
+      email: "peer@lionclubs-review.example.test", password: "synthetic-new-peer-password",
+    })).status, 401);
+    await sim.prisma.member.updateMany({ data: {
+      termsVersion: sim.load("src/lib/terms.ts").TERMS_VERSION, termsAcceptedAt: new Date(),
+    } });
+    const auth = actor => ({ headers: { Authorization: `Bearer ${actor.data.accessToken}`, "x-lionclubs-member": actor.data.memberId } });
+    const service = (actor, method, body, query = "") => sim.call(`/api/mobile/services${query}`, method, body, sim.jar(), auth(actor));
+    const need = await sim.prisma.resourceNeed.findFirstOrThrow({ where: { requestId: "review-resource" } });
+    const responded = await service(reviewer, "POST", { action: "need.respond", id: need.id, message: "合成會員可協助準備。" });
+    assert.equal(responded.status, 200, JSON.stringify(responded.data));
+    const ownerView = await service(peer, "GET", undefined, `?needId=${need.id}`);
+    assert.equal(ownerView.status, 200, JSON.stringify(ownerView.data));
+    const row = ownerView.data.needs[0];
+    assert.equal(row.canManage, true);
+    assert.equal(row.responses.length, 1);
+    const accept = { action: "need.accept", id: need.id, responseId: row.responses[0].id, version: row.version };
+    assert.equal((await service(reviewer, "POST", accept)).status, 403);
+    assert.equal((await service(peer, "POST", accept)).status, 200);
+    const matched = await sim.prisma.resourceNeed.findUniqueOrThrow({ where: { id: need.id } });
+    assert.equal(matched.status, "MATCHED");
+    assert.equal((await service(peer, "POST", { action: "need.complete", id: need.id, version: matched.version, note: "合成兩人互動完成。" })).status, 200);
+    assert.equal((await sim.prisma.resourceNeed.findUniqueOrThrow({ where: { id: need.id } })).status, "COMPLETED");
+    assert.equal(await sim.prisma.adminRole.count(), 0);
+    assert.equal(sim.inbox.length, 0);
+  });
+
+  const rejectedWithoutWrites = async () => {
+    const before = await Promise.all([sim.prisma.user.count(), sim.prisma.member.count(), sim.prisma.organization.count(), sim.prisma.meetup.count(), sim.prisma.resourceNeed.count()]);
+    await assert.rejects(seedIsolatedReview(sim.prisma, reviewerHash, new Date(), { peerPasswordHash: peerHash }), /REVIEW_DATABASE_CONTAINS_EXISTING_DATA/);
+    assert.deepEqual(await Promise.all([sim.prisma.user.count(), sim.prisma.member.count(), sim.prisma.organization.count(), sim.prisma.meetup.count(), sim.prisma.resourceNeed.count()]), before);
+  };
+  await t.test("foreign users or members cannot be adopted by the review seed", async () => {
+    const stranger = await sim.prisma.member.create({ data: {
+      name: "未知合成成員", email: "unknown@example.test", organizationId: "review-only-club", status: "ACTIVE",
+      user: { create: { email: "unknown@example.test", passwordHash: reviewerHash } },
+    } });
+    await rejectedWithoutWrites();
+    await sim.prisma.user.delete({ where: { memberId: stranger.id } });
+    await rejectedWithoutWrites();
+    await sim.prisma.member.delete({ where: { id: stranger.id } });
+  });
+  await t.test("unexpected organizations and either admin representation fail closed", async () => {
+    const organization = await sim.prisma.organization.create({ data: { name: "未知分會", level: "club", districtCode: "OTHER" } });
+    await rejectedWithoutWrites();
+    await sim.prisma.organization.delete({ where: { id: organization.id } });
+    const role = await sim.prisma.adminRole.create({ data: { memberId: "isolated-review-host", role: "SUPER_ADMIN", scopeType: "GLOBAL" } });
+    await rejectedWithoutWrites();
+    await sim.prisma.adminRole.delete({ where: { id: role.id } });
+    await sim.prisma.member.update({ where: { id: "isolated-review-host" }, data: { role: "CLUB_PRESIDENT" } });
+    await rejectedWithoutWrites();
+    await sim.prisma.member.update({ where: { id: "isolated-review-host" }, data: { role: "MEMBER" } });
+    assert.equal(await sim.prisma.adminRole.count(), 0);
+  });
+});
+
+test("the review seed refuses a reviewer account bound to the reserved peer identity", async t => {
+  const { seedIsolatedReview } = await import("../scripts/seed-isolated-review.mjs");
+  const { hash } = await import("bcryptjs");
+  const sim = await createSimulation();
+  t.after(() => sim.close());
+  const passwordHash = await hash("synthetic-review-boundary", 4);
+  await sim.prisma.organization.create({ data: { id: "review-only-club", name: "合成分會", level: "club", districtCode: "REVIEW" } });
+  await sim.prisma.member.create({ data: {
+    id: "isolated-review-host", name: "錯置的合成帳號", email: "reviewer@lionclubs-review.example.test",
+    organizationId: "review-only-club", status: "ACTIVE", organizationAssignmentStatus: "ASSIGNED",
+    user: { create: { email: "reviewer@lionclubs-review.example.test", passwordHash } },
+  } });
+  await assert.rejects(seedIsolatedReview(sim.prisma, passwordHash), /REVIEW_DATABASE_CONTAINS_EXISTING_DATA/);
+  assert.equal(await sim.prisma.user.count(), 1);
+  assert.equal(await sim.prisma.meetup.count(), 0);
+  assert.equal(await sim.prisma.resourceNeed.count(), 0);
+});

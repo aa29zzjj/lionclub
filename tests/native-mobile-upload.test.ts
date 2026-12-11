@@ -67,7 +67,7 @@ async function harness(platform = "ios") {
         export const SecureStorage={getItem:async k=>h.storage.get(k)??null,setItem:async(k,v)=>{h.storage.set(k,v)},removeItem:async k=>{h.storage.delete(k)}};
         export const Browser={}; export const App={};`, loader: "js" }));
     } }] }).then(result => result.outputFiles[0].text);
-  const requests: any[] = [], storage = new Map([["lionclubs.mobile.accessToken", "synthetic-access"], ["lionclubs.mobile.refreshToken", "synthetic-refresh"]]);
+  const requests: any[] = [], storage = new Map([["lionclubs.mobile.session.v1", JSON.stringify({ version: 1, backendId: "primary", origin: "https://native.example.invalid", memberId: "synthetic-member", accessToken: "synthetic-access", refreshToken: "synthetic-refresh" })]]);
   const state = { platform, storage, putStatus: 200, putFailure: false, signStatus: 200, responseUrl: "", signedUrl: "", async request(options: any) {
     requests.push(options);
     if (options.method === "PUT") { if (state.putFailure) throw Error(options.url); return { status: state.putStatus, url: state.responseUrl || options.url, data: "" }; }

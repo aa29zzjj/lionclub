@@ -69,7 +69,7 @@ async function harness(handler: (options: any) => Promise<any>) {
       builder.onResolve({ filter: /^@(?:capacitor|aparajita)\// }, () => ({ path: "native", namespace: "test-stub" }));
       builder.onLoad({ filter: /.*/, namespace: "test-stub" }, () => ({ contents: `const h=globalThis.__review;
         export const Capacitor={getPlatform:()=>"ios"};export const CapacitorHttp={request:o=>h.request(o)};
-        export const SecureStorage={getItem:async()=>"synthetic-token",setItem:async()=>{},removeItem:async()=>{}};
+        export const SecureStorage={getItem:async key=>key==="lionclubs.mobile.session.v1"?JSON.stringify({version:1,backendId:"primary",origin:"https://synthetic.example.invalid",memberId:"synthetic-reviewer",accessToken:"synthetic-token",refreshToken:"synthetic-refresh"}):null,setItem:async()=>{},removeItem:async()=>{}};
         export const Browser={};export const App={};`, loader: "js" }));
     } }] }).then(result => result.outputFiles[0].text);
   const context = { module: { exports: {} as any }, exports: {}, require: createRequire(import.meta.url), __review: { request: handler }, URL, setTimeout, clearTimeout };

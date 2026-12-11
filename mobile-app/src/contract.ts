@@ -1,4 +1,4 @@
-import { isIsolatedReviewer, isolatedReviewToken, selectBackend, tokenPairMatchesBackend } from "./review-backend";
+import { backendForId, backendForLogin, resolveSessionBackend, type MobileBackendBinding } from "./review-backend";
 declare const REVIEW_API_ORIGIN: string;
 const reviewOrigin = typeof REVIEW_API_ORIGIN === "string" ? REVIEW_API_ORIGIN : "";
 import { Capacitor, CapacitorHttp } from "@capacitor/core";
@@ -7,7 +7,7 @@ import { Browser } from "@capacitor/browser";
 import { App } from "@capacitor/app";
 import type { PushConfig, PushDeviceInput } from "./push-controller";
 import { readNotificationsResponse } from "./notification-contract";
-import { createMobileSessionCoordinator, mobileTokenPair } from "./mobile-session";
+import { createMobileSessionCoordinator, mobileTokenPair, MobileSessionRecordError } from "./mobile-session";
 import { NATIVE_OAUTH_REDIRECT_URI, NATIVE_OAUTH_PROTOCOL_VERSION, createNativeOAuthAttempt, nativeOAuthErrorMessage, readNativeOAuthBootstrap, waitForNativeOAuth } from "./native-oauth";
 import { bytesToBase64, createImageUploadGrants } from "./native-upload";
 import { mobileActionAcknowledged, readBlockedMembersResponse, readSessionRevocationResponse } from "./security-contract";
@@ -119,7 +119,7 @@ export type MemberReport = { id: string; reason: string; details: string | null;
 export type EventReport = { id: string; reason: string; details: string | null; reporter: { id: string; name: string }; event: { id: string; title: string } | null };
 export type ReportsResponse = { reports: MemberReport[]; eventReports: EventReport[] };
 
-export type ApiErrorCode = "UNAUTHENTICATED" | "INVALID_CREDENTIALS" | "RATE_LIMITED" | "NETWORK_ERROR" | "PROVIDER_DISABLED" | "TERMS_REQUIRED" | "UNKNOWN";
+export type ApiErrorCode = "UNAUTHENTICATED" | "SESSION_REAUTH_REQUIRED" | "INVALID_CREDENTIALS" | "RATE_LIMITED" | "NETWORK_ERROR" | "PROVIDER_DISABLED" | "TERMS_REQUIRED" | "UNKNOWN";
 export class ApiError extends Error {
   constructor(public readonly code: ApiErrorCode, message: string, public readonly status?: number, public readonly isCurrentSession?: () => boolean) {
     super(message);
@@ -189,9 +189,31 @@ export async function uploadToPresignedUrl(url: string, contentType: string, blo
 export function createApiClient(baseUrl: string) {
   const origin = baseUrl.replace(/\/$/, "");
 
-  async function request(path: string, init: { method: string; body?: unknown; expectedMemberId?: string; accessToken?: string | null; refreshToken?: string; loginEmail?: string }) {
+  function reauthRequired(epoch: number) {
+    return new ApiError("SESSION_REAUTH_REQUIRED", "App 已更新登入保護，請重新登入一次。會員資料不會因此刪除。", undefined, () => mobileSession.isCurrent(epoch));
+  }
+
+  async function boundSnapshot(epoch: number) {
+    let state: Awaited<ReturnType<typeof mobileSession.snapshot>>;
+    try { state = await mobileSession.snapshot(epoch); }
+    catch (error) {
+      if (!(error instanceof MobileSessionRecordError)) throw error;
+      publishSessionInvalidation(epoch); throw reauthRequired(epoch);
+    }
+    mobileSession.assertCurrent(epoch);
+    if (state.legacy) { publishSessionInvalidation(epoch); throw reauthRequired(epoch); }
+    if (!state.binding || !state.accessToken || !state.refreshToken || !state.memberId) {
+      publishSessionInvalidation(epoch);
+      throw new ApiError("UNAUTHENTICATED", "尚未登入", 401, () => mobileSession.isCurrent(epoch));
+    }
+    try { resolveSessionBackend(origin, reviewOrigin, state.binding); }
+    catch { publishSessionInvalidation(epoch); throw reauthRequired(epoch); }
+    return state as typeof state & { binding: MobileBackendBinding; accessToken: string; refreshToken: string; memberId: string };
+  }
+
+  async function request(path: string, init: { backend: MobileBackendBinding; method: string; body?: unknown; expectedMemberId?: string; accessToken?: string | null }) {
     let target: string;
-    try { target = selectBackend(origin, reviewOrigin, { email: init.loginEmail, token: init.accessToken ?? init.refreshToken }); }
+    try { target = resolveSessionBackend(origin, reviewOrigin, init.backend); }
     catch { throw new ApiError("UNKNOWN", "審查環境目前未開放。"); }
     try {
       return await CapacitorHttp.request({
@@ -213,19 +235,28 @@ export function createApiClient(baseUrl: string) {
   async function login(email: string, password: string): Promise<void> {
     const epoch = mobileSession.beginChange();
     await mobileSession.clear(epoch); mobileSession.assertCurrent(epoch);
-    const response = await request("/api/mobile/auth/login", { method: "POST", body: { email, password }, loginEmail: email });
+    let backend: MobileBackendBinding;
+    try { backend = backendForLogin(origin, reviewOrigin, email); }
+    catch (error) {
+      if (error instanceof Error && error.message === "ISOLATED_REVIEW_ACTOR_UNSUPPORTED") {
+        throw new ApiError("INVALID_CREDENTIALS", "此合成測試信箱尚未開放登入，請使用已核准的測試帳號。");
+      }
+      throw new ApiError("UNKNOWN", "審查環境目前未開放。");
+    }
+    const response = await request("/api/mobile/auth/login", { backend, method: "POST", body: { email, password } });
     mobileSession.assertCurrent(epoch);
     if (response.status === 401) throw new ApiError("INVALID_CREDENTIALS", response.data?.error ?? "帳號或密碼錯誤", 401);
     if (response.status === 429) throw new ApiError("RATE_LIMITED", response.data?.error ?? "嘗試次數過多，請稍後再試", 429);
     if (response.status !== 200) throw new ApiError("UNKNOWN", response.data?.error ?? `登入失敗（HTTP ${response.status}）`, response.status);
     const pair = mobileTokenPair(response.data);
-    if (!tokenPairMatchesBackend(pair, isIsolatedReviewer(email))) throw new ApiError("UNKNOWN", "登入環境無法確認。");
-    await mobileSession.writePair(epoch, pair); mobileSession.assertCurrent(epoch);
+    const memberId = response.data?.memberId;
+    if (typeof memberId !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(memberId)) throw new ApiError("UNKNOWN", "登入環境無法確認。");
+    await mobileSession.writePair(epoch, pair, { ...backend, memberId }); mobileSession.assertCurrent(epoch);
   }
 
   async function getOAuthProviders(): Promise<OAuthProvider[]> {
     if (!nativeOAuthAvailable()) return [];
-    const response = await request("/api/mobile/auth/providers", { method: "GET" });
+    const response = await request("/api/mobile/auth/providers", { backend: backendForId(origin, reviewOrigin, "primary"), method: "GET" });
     // An older server does not implement the v2 provider discovery contract.
     if (response.status === 404) return [];
     if (response.status !== 200) throw new ApiError("NETWORK_ERROR", "目前無法確認其他登入方式，仍可使用會員信箱與密碼登入。", response.status);
@@ -243,7 +274,8 @@ export function createApiClient(baseUrl: string) {
     try { attempt = await createNativeOAuthAttempt(); }
     catch { throw new ApiError("UNKNOWN", "目前無法安全開始登入，請稍後重試。"); }
     mobileSession.assertCurrent(epoch);
-    const start = await request(`/api/mobile/auth/oauth/${provider}/start`, { method: "POST", body: {
+    const backend = backendForId(origin, reviewOrigin, "primary");
+    const start = await request(`/api/mobile/auth/oauth/${provider}/start`, { backend, method: "POST", body: {
       protocolVersion: NATIVE_OAUTH_PROTOCOL_VERSION, redirectUri: NATIVE_OAUTH_REDIRECT_URI,
       state: attempt.state, codeChallenge: attempt.codeChallenge, codeChallengeMethod: "S256",
     } });
@@ -267,22 +299,22 @@ export function createApiClient(baseUrl: string) {
 
     if (!result.code) throw new ApiError(result.error === "OAUTH_CANCELLED" ? "UNAUTHENTICATED" : "UNKNOWN", nativeOAuthErrorMessage(result.error));
 
-    const exchange = await request("/api/mobile/auth/oauth/exchange", { method: "POST", body: {
+    const exchange = await request("/api/mobile/auth/oauth/exchange", { backend, method: "POST", body: {
       protocolVersion: NATIVE_OAUTH_PROTOCOL_VERSION, code: result.code, codeVerifier: attempt.codeVerifier,
       state: attempt.state, redirectUri: NATIVE_OAUTH_REDIRECT_URI,
     } });
     mobileSession.assertCurrent(epoch);
     if (exchange.status !== 200) throw new ApiError("UNAUTHENTICATED", exchange.data?.error ?? "登入連結已過期，請重新開始", exchange.status);
     const pair = mobileTokenPair(exchange.data);
-    if (!tokenPairMatchesBackend(pair, false)) throw new ApiError("UNKNOWN", "登入環境無法確認。");
-    await mobileSession.writePair(epoch, pair); mobileSession.assertCurrent(epoch);
+    const memberId = exchange.data?.memberId;
+    if (typeof memberId !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(memberId)) throw new ApiError("UNKNOWN", "登入環境無法確認。");
+    await mobileSession.writePair(epoch, pair, { ...backend, memberId }); mobileSession.assertCurrent(epoch);
   }
 
   async function refresh(epoch: number): Promise<boolean> {
     return mobileSession.refreshOnce(epoch, async () => {
-      const { refreshToken } = await mobileSession.snapshot(epoch); mobileSession.assertCurrent(epoch);
-      if (!refreshToken) return invalidateExpiredSession(epoch);
-      const response = await request("/api/mobile/auth/refresh", { method: "POST", body: { refreshToken }, refreshToken });
+      const { refreshToken, binding } = await boundSnapshot(epoch);
+      const response = await request("/api/mobile/auth/refresh", { backend: binding, method: "POST", body: { refreshToken } });
       mobileSession.assertCurrent(epoch);
       if (response.status === 401) {
         // Only explicit current-session rejection invalidates the pair. A late
@@ -293,7 +325,6 @@ export function createApiClient(baseUrl: string) {
       let pair: ReturnType<typeof mobileTokenPair>;
       try {
         pair = mobileTokenPair(response.data);
-        if (!tokenPairMatchesBackend(pair, isolatedReviewToken(refreshToken))) throw Error("TOKEN_BACKEND_MISMATCH");
       }
       catch { throw new ApiError("UNKNOWN", "登入更新回覆尚未確認，請稍後重試。", response.status); }
       try { await mobileSession.writePair(epoch, pair); mobileSession.assertCurrent(epoch); }
@@ -308,24 +339,20 @@ export function createApiClient(baseUrl: string) {
   /** Authenticated call with one automatic retry after a refresh, for any /api/mobile/* route. */
   async function authedRequest(path: string, init: { method: string; body?: unknown; expectedMemberId?: string }) {
     const epoch = mobileSession.capture();
-    const { accessToken } = await mobileSession.snapshot(epoch); mobileSession.assertCurrent(epoch);
-    if (!accessToken) {
-      publishSessionInvalidation(epoch);
-      throw new ApiError("UNAUTHENTICATED", "尚未登入", 401, () => mobileSession.isCurrent(epoch));
-    }
+    const { accessToken, binding, memberId } = await boundSnapshot(epoch);
+    if (init.expectedMemberId && init.expectedMemberId !== memberId) throw new ApiError("UNAUTHENTICATED", "登入狀態已更新，請重新確認本人帳號");
 
-    let response = await request(path, { ...init, accessToken });
+    let response = await request(path, { ...init, backend: binding, accessToken });
     mobileSession.assertCurrent(epoch);
     if (response.status === 401) {
       // Another request may already have refreshed this SAME session while our
       // old-token response was in flight. Never refresh or retry as a new epoch.
-      const latest = await mobileSession.snapshot(epoch); mobileSession.assertCurrent(epoch);
+      const latest = await boundSnapshot(epoch);
       const refreshed = latest.accessToken && latest.accessToken !== accessToken ? true : await refresh(epoch);
       mobileSession.assertCurrent(epoch);
       if (!refreshed) throw new ApiError("UNAUTHENTICATED", "登入已過期，請重新登入");
-      const { accessToken: refreshedAccessToken } = await mobileSession.snapshot(epoch); mobileSession.assertCurrent(epoch);
-      if (!refreshedAccessToken) throw new ApiError("UNAUTHENTICATED", "尚未登入");
-      response = await request(path, { ...init, accessToken: refreshedAccessToken });
+      const { accessToken: refreshedAccessToken, binding: refreshedBinding } = await boundSnapshot(epoch);
+      response = await request(path, { ...init, backend: refreshedBinding, accessToken: refreshedAccessToken });
       mobileSession.assertCurrent(epoch);
       // A retry may discover a revoked session even after refresh succeeded.
       // Match the backend's authentication refusal exactly: other 401s (for
@@ -338,8 +365,11 @@ export function createApiClient(baseUrl: string) {
   }
 
   async function me(): Promise<Member> {
+    const epoch = mobileSession.capture();
     const response = await authedRequest("/api/mobile/me", { method: "GET" });
     if (response.status !== 200) throw new ApiError("UNKNOWN", response.data?.error ?? `讀取會員資料失敗（HTTP ${response.status}）`, response.status);
+    const state = await boundSnapshot(epoch);
+    if (response.data?.id !== state.memberId) return invalidateExpiredSession(epoch);
     return response.data as Member;
   }
 
@@ -394,14 +424,14 @@ export function createApiClient(baseUrl: string) {
 
   async function logout(): Promise<() => boolean> {
     const epoch = mobileSession.beginChange();
-    let accessToken: string | null;
-    try { accessToken = await mobileSession.clear(epoch); mobileSession.assertCurrent(epoch); }
+    let previous: Awaited<ReturnType<typeof mobileSession.clear>>;
+    try { previous = await mobileSession.clear(epoch); mobileSession.assertCurrent(epoch); }
     catch { throw new ApiError("UNKNOWN", "此裝置的本機登入清除尚未確認，請重試登出。", undefined, () => mobileSession.isCurrent(epoch)); }
-    if (accessToken) {
+    if (previous) {
       // Best-effort only: stateless JWTs can't be revoked server-side per device.
       // Local tokens are already cleared above regardless of this call's outcome.
       try {
-        await request("/api/mobile/auth/logout", { method: "POST", accessToken });
+        await request("/api/mobile/auth/logout", { backend: previous, method: "POST", accessToken: previous.accessToken });
       } catch {
         /* ignore */
       }
@@ -442,8 +472,22 @@ export function createApiClient(baseUrl: string) {
 
   async function hasStoredSession(): Promise<boolean> {
     const epoch = mobileSession.capture();
-    const pair = await mobileSession.snapshot(epoch); mobileSession.assertCurrent(epoch);
-    return pair.accessToken !== null && pair.refreshToken !== null;
+    let state: Awaited<ReturnType<typeof mobileSession.snapshot>>;
+    try { state = await mobileSession.snapshot(epoch); }
+    catch (error) { if (error instanceof MobileSessionRecordError) throw reauthRequired(epoch); throw error; }
+    mobileSession.assertCurrent(epoch);
+    if (state.legacy) throw reauthRequired(epoch);
+    if (!state.binding) return false;
+    try { resolveSessionBackend(origin, reviewOrigin, state.binding); }
+    catch { throw reauthRequired(epoch); }
+    return true;
+  }
+
+  async function getWebsiteUrl(path: string): Promise<string> {
+    if (!["/profile", "/account/delete", "/privacy", "/terms", "/support"].includes(path)) throw new ApiError("UNKNOWN", "無法開啟這個網頁。");
+    const epoch = mobileSession.capture();
+    const { binding } = await boundSnapshot(epoch);
+    return new URL(path, resolveSessionBackend(origin, reviewOrigin, binding)).href;
   }
 
   async function getFriends(): Promise<FriendsResponse> {
@@ -598,10 +642,7 @@ export function createApiClient(baseUrl: string) {
     let isCurrent = () => mobileSession.isCurrent(epoch);
     if (result.currentSessionRetained) {
       try {
-        const { accessToken } = await mobileSession.snapshot(epoch);
-        if (!accessToken || !tokenPairMatchesBackend(result.pair, isolatedReviewToken(accessToken))) {
-          throw Error("TOKEN_BACKEND_MISMATCH");
-        }
+        await boundSnapshot(epoch);
         await mobileSession.writePair(epoch, result.pair);
         mobileSession.assertCurrent(epoch);
       }
@@ -730,7 +771,7 @@ export function createApiClient(baseUrl: string) {
     onSessionInvalidated(listener: (isCurrent: () => boolean) => void) { invalidatedListeners.add(listener); return () => { invalidatedListeners.delete(listener); }; },
     captureSessionGuard() { const epoch = mobileSession.capture(); return () => mobileSession.isCurrent(epoch); },
     getPushConfig, registerPushDevice, disablePushDevice, getPushReceipts, markPushReceiptsRead,
-    login, loginWithProvider, me, getTermsConsent, acceptTerms, updateProfile, createAvatarUpload, resendVerificationEmail, logout, hasStoredSession,
+    login, loginWithProvider, me, getTermsConsent, acceptTerms, updateProfile, createAvatarUpload, resendVerificationEmail, logout, hasStoredSession, getWebsiteUrl,
     getFriends, searchMembers, addFriendByQr, requestFriend, respondFriend,
     getMember, blockMember, unblockMember, reportMember,
     getEvents, getEventsFull, createEvent, createEventCoverUpload, getEvent, toggleEventRegistration, checkInToEvent,

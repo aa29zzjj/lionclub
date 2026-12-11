@@ -104,7 +104,11 @@ export default function App() {
       try {
         if (await api.hasStoredSession()) await loadMe();
         else setPhase("signed-out");
-      } catch { setPhase("offline"); }
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.code === "SESSION_REAUTH_REQUIRED") {
+          setMember(null); setSignedOutNotice(failure.message); setPhase("signed-out");
+        } else setPhase("offline");
+      }
     })();
   }, [loadMe]);
 

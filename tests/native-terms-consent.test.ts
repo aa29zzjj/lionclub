@@ -5,7 +5,11 @@ import { runInNewContext } from "node:vm";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { TERMS_VERSION } from "../src/lib/terms";
-import { MOBILE_ACCESS_TOKEN_KEY as ACCESS, MOBILE_REFRESH_TOKEN_KEY as REFRESH } from "../mobile-app/src/mobile-session";
+import { MOBILE_SESSION_KEY as SESSION, type MobileSessionRecord } from "../mobile-app/src/mobile-session";
+
+const apiBase = "https://native.example.invalid";
+const initialSession: MobileSessionRecord = { version: 1, backendId: "primary", origin: apiBase, memberId: "member-A",
+  accessToken: "synthetic-access-A", refreshToken: "synthetic-refresh-A" };
 
 let compiled: Promise<string>;
 function source() {
@@ -20,10 +24,10 @@ function source() {
     } }] }).then(result => result.outputFiles[0].text);
 }
 async function harness(request: (options: any) => Promise<any>) {
-  const storage = new Map([[ACCESS, "synthetic-access-A"], [REFRESH, "synthetic-refresh-A"]]);
+  const storage = new Map([[SESSION, JSON.stringify(initialSession)]]);
   const context = { module: { exports: {} as any }, exports: {}, require: createRequire(import.meta.url), __termsTest: { request, storage }, URL, setTimeout, clearTimeout, TextEncoder };
   runInNewContext(await source(), context);
-  return { client: context.module.exports.createApiClient("https://native.example.invalid"), storage };
+  return { client: context.module.exports.createApiClient(apiBase), storage };
 }
 const status = (accepted = false) => ({ termsVersion: TERMS_VERSION, accepted, termsAcceptedAt: accepted ? "2026-11-08T01:00:00.000Z" : null });
 const response = (data: unknown, status = 200) => ({ status, data });
@@ -74,12 +78,14 @@ test("late acceptance cannot update a new account's local consent state", async 
   const started = new Promise<void>(resolve => { start = resolve; }), pending = new Promise(resolve => { finish = resolve; });
   const h = await harness(async options => {
     if (options.url.endsWith("/terms-consent")) { start(); return pending; }
-    if (options.url.endsWith("/auth/login")) return response({ accessToken: "synthetic-access-B", refreshToken: "synthetic-refresh-B" });
+    if (options.url.endsWith("/auth/login")) return response({ accessToken: "synthetic-access-B", refreshToken: "synthetic-refresh-B", memberId: "member-B" });
     throw Error("Unexpected call");
   });
   const accepted = h.client.acceptTerms(TERMS_VERSION); const rejected = assert.rejects(accepted, { code: "UNAUTHENTICATED" });
   await started; await h.client.login("B@example.invalid", "synthetic"); finish(response({ ok: true, ...status(true) })); await rejected;
-  assert.equal(h.storage.get(ACCESS), "synthetic-access-B");
+  assert.deepEqual(JSON.parse(h.storage.get(SESSION)!), { version: 1, backendId: "primary", origin: apiBase,
+    memberId: "member-B", accessToken: "synthetic-access-B", refreshToken: "synthetic-refresh-B" });
+  assert.equal(h.storage.size, 1);
 });
 test("an activity terms gate is a distinguishable native error and does not automatically consent or resubmit", async () => {
   let calls = 0;
